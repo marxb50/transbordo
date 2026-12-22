@@ -1,11 +1,11 @@
 'use strict';
 
-const CACHE_NAME = 'selim-transbordo-shell-20261222-1';
+const CACHE_NAME = 'selim-transbordo-shell-20261222-2';
 const CACHE_PREFIX = 'selim-transbordo-shell-';
 const SHELL_ASSETS = [
   './index.html',
-  './styles.css?v=20261222-1',
-  './app.js?v=20261222-1',
+  './styles.css?v=20261222-2',
+  './app.js?v=20261222-2',
   './assets/logo-parnamirim.png'
 ];
 
@@ -16,7 +16,7 @@ self.addEventListener('install', event => {
     // previously working offline shell active.
     await cache.addAll(SHELL_ASSETS.map(asset => new Request(new URL(asset, self.registration.scope), { cache: 'reload' })));
     const html = await cache.match(new URL('./index.html', self.registration.scope));
-    if (!html || !(await html.text()).includes('app.js?v=20261222-1')) throw new Error('A nova versão ainda não está disponível por completo.');
+    if (!html || !(await html.text()).includes('app.js?v=20261222-2')) throw new Error('A nova versão ainda não está disponível por completo.');
     await self.skipWaiting();
   })());
 });
@@ -46,7 +46,7 @@ self.addEventListener('fetch', event => {
         if (response.ok) {
           // Keep this cache internally version-matched across Pages updates.
           const html = await response.clone().text();
-          if (html.includes('app.js?v=20261222-1')) await cache.put(index, response.clone());
+          if (html.includes('app.js?v=20261222-2')) await cache.put(index, response.clone());
           return response;
         }
       } catch (error) { /* The cached shell is the fallback for network failure. */ }

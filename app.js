@@ -387,7 +387,7 @@ async function readBootstrap() {
       state.bootstrapCached = false;
     }
     renderOfflineReadiness();
-    setStatus('Conectado à planilha do Transbordo. Pronto para registrar.', 'ok');
+    setStatus('Pronto para registrar', 'ok');
   } catch (error) {
     if (state.bootstrapLoadedAt) {
       setStatus(`Não foi possível atualizar as opções. Usando os dados salvos em ${savedBootstrapLabel()}.`, 'offline');
@@ -700,14 +700,17 @@ async function restoreCachedBootstrap() {
 function renderOfflineReadiness() {
   const node = $('offlineStatus');
   if (state.shellReady && state.bootstrapCached) {
-    node.textContent = 'Pronto para usar sem internet neste aparelho.';
+    node.textContent = '';
     node.className = 'offline-readiness ready';
+    node.hidden = true;
   } else if (navigator.onLine) {
-    node.textContent = 'Preparando acesso offline. Mantenha a conexão até aparecer “Pronto para usar sem internet”.';
+    node.textContent = 'Preparando acesso offline...';
     node.className = 'offline-readiness';
+    node.hidden = false;
   } else {
-    node.textContent = 'A preparação para uso offline ainda não foi confirmada neste aparelho.';
+    node.textContent = 'Acesso offline ainda não preparado.';
     node.className = 'offline-readiness';
+    node.hidden = false;
   }
 }
 

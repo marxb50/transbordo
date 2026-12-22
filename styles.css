@@ -34,7 +34,7 @@ button:disabled { cursor: wait; opacity: .65; }
 
 .page-shell { max-width: 1080px; margin: 0 auto; padding: 24px 22px 64px; }
 .connection-panel { margin-bottom: 25px; padding: 15px 18px; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 3px 12px #0d25520a; }
-.system-status { display: inline-flex; align-items: center; gap: 10px; margin: 0 0 25px; padding: 8px 14px; background: #e5ecf5; border-radius: 30px; color: var(--navy); font-size: .82rem; font-weight: 700; }
+.system-status { display: inline-flex; align-items: center; gap: 10px; margin: 0; padding: 8px 14px; background: #e5ecf5; border-radius: 30px; color: var(--navy); font-size: .82rem; font-weight: 700; }
 .system-status::before { content: ''; width: 9px; height: 9px; flex: none; background: var(--muted); border-radius: 50%; }
 .system-status.ok::before { background: #258559; }
 .system-status.error::before { background: #bb4b32; }
@@ -42,10 +42,8 @@ button:disabled { cursor: wait; opacity: .65; }
 .system-status.offline::before { background: #c18a00; }
 .system-status.pending { background: #e4f5f8; color: #075d70; }
 .system-status.pending::before { background: var(--cyan); }
-.offline-readiness { margin: -15px 0 14px; color: var(--muted); font-size: .84rem; font-weight: 700; }
-.offline-readiness.ready { color: var(--success); }
-.offline-note { margin: 0; color: var(--muted); font-size: .84rem; }
-.queue-status { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px 16px; margin: 0 0 18px; padding: 13px 15px; background: #fff8df; border: 1px solid #e8d58d; border-radius: 10px; color: #534400; }
+.offline-readiness { margin: 10px 0 0; color: var(--muted); font-size: .84rem; font-weight: 700; }
+.queue-status { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px 16px; margin: 14px 0 0; padding: 13px 15px; background: #fff8df; border: 1px solid #e8d58d; border-radius: 10px; color: #534400; }
 .queue-status > p { grid-column: 1; margin: 0; font-weight: 700; }
 .queue-status > .secondary-button { grid-column: 2; grid-row: 1; min-height: 42px; font-size: .88rem; }
 .pending-details { grid-column: 1 / -1; border-top: 1px solid #e8d58d; padding-top: 8px; }
