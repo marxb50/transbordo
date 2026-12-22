@@ -7,8 +7,8 @@
   <meta name="description" content="Registro de carretas e coletores do Transbordo SELIM, Parnamirim.">
   <title>Transbordo SELIM · Parnamirim</title>
   <link rel="icon" href="assets/logo-parnamirim.png">
-  <link rel="stylesheet" href="styles.css">
-  <script src="app.js?v=20261008-3" defer></script>
+  <link rel="stylesheet" href="styles.css?v=20261222-1">
+  <script src="app.js?v=20261222-1" defer></script>
 </head>
 <body>
   <header class="site-header">
@@ -25,6 +25,7 @@
   <main class="page-shell">
     <section class="connection-panel" aria-label="Estado da conexão e sincronização">
       <p id="systemStatus" class="system-status" role="status" aria-live="polite">Conectando aos dados...</p>
+      <p id="offlineStatus" class="offline-readiness" role="status">Preparando acesso offline...</p>
       <div id="queueStatus" class="queue-status" role="status" aria-live="polite" hidden>
         <p id="queueMessage"></p>
         <button id="syncPending" class="secondary-button" type="button" hidden>Sincronizar agora</button>
@@ -33,7 +34,7 @@
           <ul id="pendingList"></ul>
         </details>
       </div>
-      <p class="offline-note">Para usar sem internet, abra este link conectado pelo menos uma vez neste aparelho e navegador, para carregar as placas, bairros e fiscais. Registros pendentes ficam somente neste aparelho até serem enviados; não limpe os dados do navegador nem troque de aparelho antes da confirmação.</p>
+      <p class="offline-note">Abra este link com internet e aguarde a confirmação de que está pronto para uso offline. As saídas, retornos e coletores guardados neste aparelho serão enviados ao voltar a conexão. Mantenha a página aberta ou abra-a novamente quando estiver conectado.</p>
     </section>
 
     <section class="start-section" aria-labelledby="startTitle">

@@ -10,11 +10,14 @@ const state = {
   demo: false,
   mode: '',
   step: 'saida',
+  confirmedTrips: [],
   openTrips: [],
   options: { carretasPlates: [], collectorPlates: [], neighborhoods: [], fiscals: [] },
   bootstrapLoadedAt: null,
+  bootstrapCached: false,
+  shellReady: false,
   syncingQueue: false,
-  pendingReturnTripIds: new Set()
+  pendingItems: []
 };
 
 const $ = id => document.getElementById(id);
@@ -24,6 +27,11 @@ const percentFormat = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 
 const OFFLINE_DB_NAME = 'selim-transbordo-offline-v1';
 const OFFLINE_DB_VERSION = 1;
 let offlineDbPromise;
+let bootstrapPromise;
+let syncPromise;
+
+// A departure can be referenced on the same device before it has a server ID.
+function temporaryTripId(requestId) { return `viagem-${requestId}`; }
 
 const offlineStore = {
   open() {
@@ -52,14 +60,14 @@ const offlineStore = {
       const tx = db.transaction(storeName, mode);
       let result;
       try { result = action(tx.objectStore(storeName)); }
-      catch (error) { reject(error); return; }
+      catch (error) { tx.abort(); reject(error); return; }
       tx.oncomplete = () => resolve(result?.result);
       tx.onerror = () => reject(tx.error || new Error('Falha ao salvar no aparelho.'));
       tx.onabort = () => reject(tx.error || new Error('O armazenamento local foi interrompido.'));
     });
   },
   put(item) { return this.transaction('pending', 'readwrite', store => store.put(item)); },
-  remove(id) { return this.transaction('pending', 'readwrite', store => store.delete(id)); },
+  get(id) { return this.transaction('pending', 'readonly', store => store.get(id)); },
   list() {
     return this.transaction('pending', 'readonly', store => store.getAll()).then(items =>
       (items || []).sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -71,6 +79,71 @@ const offlineStore = {
   async loadBootstrap() {
     const record = await this.transaction('meta', 'readonly', store => store.get('bootstrap'));
     return record?.value || null;
+  },
+  async markForReview(id, message) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('pending', 'readwrite');
+      const store = tx.objectStore('pending');
+      const request = store.get(id);
+      request.onsuccess = () => {
+        if (request.result) store.put({ ...request.result, needsAttention: true, lastError: message });
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = tx.onerror = () => reject(tx.error || new Error('Falha ao guardar a pendência.'));
+    });
+  },
+  // Confirm the departure and its dependent records in one IndexedDB
+  // transaction. Closing the browser midway cannot orphan a return/collector.
+  async acknowledge(item, result) {
+    const isDeparture = item.method === 'registrarSaida';
+    const isReturn = item.method === 'registrarRetorno';
+    const trip = result.viagem;
+    if ((isDeparture || isReturn) && (!trip || !clean(trip.id) || !clean(trip.placaCarreta))) {
+      const error = new Error('Não foi possível confirmar a identificação da viagem.');
+      error.retryable = true;
+      throw error;
+    }
+    if (!isDeparture && !isReturn && !clean(result.registro?.id)) {
+      const error = new Error('Não foi possível confirmar a identificação do coletor.');
+      error.retryable = true;
+      throw error;
+    }
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['pending', 'meta'], 'readwrite');
+      const pending = tx.objectStore('pending');
+      const meta = tx.objectStore('meta');
+      const all = pending.getAll();
+      all.onsuccess = () => {
+        // Another tab may have confirmed this request already.
+        if (!all.result.some(record => record.id === item.id)) return;
+        if (isDeparture) {
+          const localId = temporaryTripId(item.id);
+          for (const record of all.result) {
+            if (record.args?.[0]?.viagemId === localId) {
+              record.args[0].viagemId = clean(trip.id);
+              pending.put(record);
+            }
+          }
+        }
+        if (isDeparture || isReturn) {
+          const saved = meta.get('bootstrap');
+          saved.onsuccess = () => {
+            const value = saved.result?.value;
+            if (!value) return;
+            const trips = (value.openTrips || []).filter(row => clean(row.id) !== clean(trip.id));
+            if (isDeparture && trip.status === 'EM_VIAGEM') {
+              trips.unshift({ id: clean(trip.id), placaCarreta: plate(trip.placaCarreta), saidaEm: trip.saidaEm });
+            }
+            meta.put({ key: 'bootstrap', value: { ...value, openTrips: trips } });
+          };
+        }
+        pending.delete(item.id);
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = tx.onerror = () => reject(tx.error || new Error('Falha ao confirmar o envio neste aparelho.'));
+    });
   }
 };
 
@@ -85,11 +158,11 @@ const bridge = {
       response = await fetch(endpoint, {
         method: 'POST', mode: 'cors', credentials: 'omit', redirect: 'follow',
         referrerPolicy: 'no-referrer', headers: {'Content-Type':'text/plain;charset=utf-8'},
-        body: JSON.stringify({public:true,method,args}), signal: AbortSignal.timeout(90000)
+        body: JSON.stringify({public:true,method,args}), signal: AbortSignal.timeout(method === 'getBootstrap' ? 20000 : 90000)
       });
       if (!response.ok) {
         const error = new Error('Conexão indisponível.');
-        error.retryable = response.status === 429 || response.status >= 500;
+        error.retryable = [404,408,425,429].includes(response.status) || response.status >= 500;
         throw error;
       }
       let result;
@@ -101,7 +174,7 @@ const bridge = {
       }
       if (result?.success !== true) {
         const error = new Error(result?.error || 'Não foi possível concluir.');
-        error.retryable = false;
+        error.retryable = /sistema est[aá] ocupado|temporar|service unavailable|too many times|internal error|try again|quota exceeded/i.test(error.message);
         throw error;
       }
       return result;
@@ -223,10 +296,21 @@ function fillSelect(id, values, first, labels = {}) {
 }
 
 function tripLabel(trip) {
-  return `${plate(trip.placaCarreta)} · saída ${formatDateTime(trip.saidaEm)}`;
+  return `${plate(trip.placaCarreta)} · saída ${formatDateTime(trip.saidaEm)}${trip.pending ? ' · aguardando envio' : ''}`;
 }
 
 function renderOpenTrips() {
+  const pendingReturns = new Set(state.pendingItems
+    .filter(item => item.method === 'registrarRetorno')
+    .map(item => clean(item.args[0].viagemId)));
+  const departures = state.pendingItems.filter(item => item.method === 'registrarSaida').map(item => ({
+    id: temporaryTripId(item.id),
+    placaCarreta: plate(item.args[0].placaCarreta),
+    saidaEm: item.args[0].ocorridoEm || item.createdAt,
+    pending: true
+  }));
+  state.openTrips = [...departures, ...state.confirmedTrips]
+    .filter(trip => !pendingReturns.has(clean(trip.id)));
   const options = [
     { id: 'retornoViagem', first: 'Selecione a saída correspondente' },
     { id: 'coletorViagem', first: 'Não sei a viagem / nenhuma viagem aberta' }
@@ -235,26 +319,24 @@ function renderOpenTrips() {
     const select = $(config.id);
     const former = select.value;
     select.replaceChildren(new Option(config.first, ''));
-    const available = config.id === 'retornoViagem'
-      ? state.openTrips.filter(trip => !state.pendingReturnTripIds.has(clean(trip.id)))
-      : state.openTrips;
-    available.forEach(trip => select.add(new Option(tripLabel(trip), clean(trip.id))));
+    state.openTrips.forEach(trip => select.add(new Option(tripLabel(trip), clean(trip.id))));
     if ([...select.options].some(option => option.value === former)) select.value = former;
   }
-  const availableReturns = state.openTrips.filter(trip => !state.pendingReturnTripIds.has(clean(trip.id))).length;
+  const availableReturns = state.openTrips.length;
   $('retornoViagemHint').textContent = availableReturns
     ? `${availableReturns} saída(s) aguardando retorno. Confira placa e horário.`
-    : state.pendingReturnTripIds.size
+    : pendingReturns.size
       ? 'O retorno desta saída já está aguardando sincronização neste aparelho.'
       : 'Nenhuma saída em aberto. Registre primeiro a saída da carreta.';
 }
 
 function applyBootstrap(data, loadedAt = new Date().toISOString()) {
-  state.openTrips = Array.isArray(data.openTrips) ? data.openTrips : [];
+  state.confirmedTrips = Array.isArray(data.openTrips) ? data.openTrips : [];
   state.options = data.options || state.options;
   state.bootstrapLoadedAt = loadedAt;
-  fillSelect('saidaPlaca', state.options.carretasPlates, 'Selecione a carreta');
-  fillSelect('coletorCarreta', state.options.carretasPlates, 'Não sei / não informado');
+  const carretas = [...(state.options.carretasPlates || []), ...state.confirmedTrips.map(trip => plate(trip.placaCarreta))];
+  fillSelect('saidaPlaca', carretas, 'Selecione a carreta');
+  fillSelect('coletorCarreta', carretas, 'Não sei / não informado');
   fillSelect('coletorPlaca', state.options.collectorPlates, 'Selecione o coletor', data.collectorLabels);
   fillSelect('coletorBairro', state.options.neighborhoods, 'Selecione o bairro');
   ['saidaFiscal','retornoFiscal','coletorFiscal'].forEach(id=>fillSelect(id,state.options.fiscals,'Selecione o fiscal'));
@@ -268,7 +350,18 @@ function savedBootstrapLabel() {
     : '';
 }
 
-async function refreshBootstrap() {
+function refreshBootstrap() {
+  if (bootstrapPromise) return bootstrapPromise;
+  if (syncPromise) return Promise.resolve();
+  bootstrapPromise = withSyncLock(readBootstrap).finally(() => { bootstrapPromise = null; });
+  return bootstrapPromise;
+}
+
+function withSyncLock(callback) {
+  return navigator.locks?.request ? navigator.locks.request('selim-transbordo-sync-v1', callback) : callback();
+}
+
+async function readBootstrap() {
   if (navigator.onLine === false) {
     setStatus(state.bootstrapLoadedAt
       ? `Sem internet. Usando as opções salvas em ${savedBootstrapLabel()}.`
@@ -277,14 +370,23 @@ async function refreshBootstrap() {
   }
   try {
     const result = assertResult(await bridge.call('getBootstrap'));
+    if (!Array.isArray(result.openTrips) || !['carretasPlates','collectorPlates','neighborhoods','fiscals'].every(key => Array.isArray(result.options?.[key]) && result.options[key].length)) {
+      throw new Error('Não foi possível confirmar o cadastro de veículos e fiscais.');
+    }
     const loadedAt = new Date().toISOString();
     applyBootstrap(result, loadedAt);
-    await offlineStore.saveBootstrap({
-      openTrips: state.openTrips,
-      options: state.options,
-      collectorLabels: result.collectorLabels || {},
-      loadedAt
-    }).catch(() => {});
+    try {
+      await offlineStore.saveBootstrap({
+        openTrips: state.confirmedTrips,
+        options: state.options,
+        collectorLabels: result.collectorLabels || {},
+        loadedAt
+      });
+      state.bootstrapCached = true;
+    } catch (error) {
+      state.bootstrapCached = false;
+    }
+    renderOfflineReadiness();
     setStatus('Conectado à planilha do Transbordo. Pronto para registrar.', 'ok');
   } catch (error) {
     if (state.bootstrapLoadedAt) {
@@ -300,7 +402,7 @@ async function refreshBootstrap() {
 function pendingTitle(item) {
   const payload = item.args?.[0] || {};
   if (item.method === 'registrarSaida') return `Saída da carreta ${payload.placaCarreta || '—'}`;
-  if (item.method === 'registrarRetorno') return `Retorno da viagem ${payload.viagemId || '—'} · ${formatKg(payload.pesoKg)}`;
+  if (item.method === 'registrarRetorno') return `Retorno da carreta ${payload.placaCarreta || '—'} · ${formatKg(payload.pesoKg)}`;
   if (item.method === 'registrarColetor') return `Coletor ${payload.placaColetor || '—'} · ${payload.bairro || 'bairro não informado'}`;
   return 'Registro do Transbordo';
 }
@@ -310,10 +412,7 @@ async function renderQueueStatus() {
     const items = await offlineStore.list();
     const box = $('queueStatus');
     if (!box) return;
-    state.pendingReturnTripIds = new Set(items
-      .filter(item => item.method === 'registrarRetorno')
-      .map(item => clean(item.args?.[0]?.viagemId))
-      .filter(Boolean));
+    state.pendingItems = items;
     renderOpenTrips();
     box.hidden = items.length === 0;
     const waiting = items.length;
@@ -321,7 +420,7 @@ async function renderQueueStatus() {
     const message = $('queueMessage');
     if (message && waiting) {
       message.textContent = attention
-        ? `${waiting} registro(s) ainda estão somente neste aparelho; ${attention} precisa(m) de conferência porque o servidor recusou o envio. Nada foi apagado.`
+        ? `${waiting} registro(s) aguardam envio; ${attention} precisa(m) de conferência com a SELIM. Os lançamentos continuam guardados neste aparelho.`
         : `${waiting} registro(s) aguardam envio. Ainda não aparecem na planilha nem nos relatórios do Admin.`;
     }
     const button = $('syncPending');
@@ -357,86 +456,122 @@ async function renderQueueStatus() {
 }
 
 async function storePending(method, payload) {
-  await offlineStore.put({
+  const existing = await offlineStore.get(payload.clientRequestId);
+  if (existing) return existing;
+  const createdAt = new Date().toISOString();
+  const item = {
     id: payload.clientRequestId,
     method,
-    args: [{ ...payload }],
-    createdAt: new Date().toISOString(),
+    args: [{ ...payload, ocorridoEm: createdAt }],
+    createdAt,
     needsAttention: false
-  });
+  };
+  await offlineStore.put(item);
   await renderQueueStatus();
+  return item;
 }
 
-async function syncPendingQueue({ manual = false } = {}) {
-  if (state.syncingQueue || !navigator.onLine) {
-    await renderQueueStatus();
-    return;
-  }
-  state.syncingQueue = true;
+function itemPlate(item) {
+  const payload = item.args[0];
+  if (payload.placaCarreta) return plate(payload.placaCarreta);
+  const trip = state.confirmedTrips.find(row => clean(row.id) === payload.viagemId);
+  return plate(trip?.placaCarreta);
+}
+
+async function confirmPending(item, result) {
+  const localId = item.method === 'registrarSaida' ? temporaryTripId(item.id) : '';
+  const selected = ['retornoViagem','coletorViagem'].filter(id => localId && $(id).value === localId);
+  await offlineStore.acknowledge(item, result);
+  const cached = await offlineStore.loadBootstrap();
+  if (cached) state.confirmedTrips = cached.openTrips || [];
   await renderQueueStatus();
+  for (const id of selected) {
+    const select = $(id);
+    if ([...select.options].some(option => option.value === result.viagem.id)) select.value = result.viagem.id;
+  }
+}
+
+function syncPendingQueue({ manual = false } = {}) {
+  if (syncPromise) return syncPromise;
+  if (!navigator.onLine) return renderQueueStatus();
+  state.syncingQueue = true;
+  syncPromise = (async () => {
+    try {
+      await renderQueueStatus();
+      if (bootstrapPromise) await bootstrapPromise;
+      await withSyncLock(async () => {
+        await drainPendingQueue(manual);
+        if (navigator.onLine) await readBootstrap();
+      });
+    } catch (error) {
+      toast(error.message || 'Falha ao acessar os registros pendentes.', 'error');
+    } finally {
+      state.syncingQueue = false;
+      await renderQueueStatus();
+    }
+  })().finally(() => { syncPromise = null; });
+  return syncPromise;
+}
+
+async function drainPendingQueue(manual) {
   let sent = 0;
   let problem = null;
-  try {
+  const visited = new Set();
+  const blockedTrips = new Set();
+  const blockedPlates = new Set();
+  function blockDependents(item) {
+    if (item.method === 'registrarColetor') return;
+    const tripId = item.method === 'registrarSaida' ? temporaryTripId(item.id) : clean(item.args[0].viagemId);
+    if (tripId) blockedTrips.add(tripId);
+    const plate = itemPlate(item);
+    if (plate) blockedPlates.add(plate);
+  }
+  while (navigator.onLine) {
+    // Re-read the queue after each acknowledgement. It may contain a newly
+    // resolved server trip ID or a new item added while sending another one.
     const items = await offlineStore.list();
-    for (const item of items) {
-      if (item.needsAttention && !manual) continue;
-      try {
-        await bridge.call(item.method, item.args);
-        await offlineStore.remove(item.id);
-        sent += 1;
-      } catch (error) {
-        if (!error.retryable) {
-          item.needsAttention = true;
-          item.lastError = error.message;
-          item.lastAttemptAt = new Date().toISOString();
-          await offlineStore.put(item);
-          problem = { type: 'rejected', error };
-        } else {
-          problem = { type: 'network', error };
-        }
-        break;
-      }
+    const item = items.find(record => !visited.has(record.id));
+    if (!item) break;
+    visited.add(item.id);
+    const payload = item.args[0];
+    if (blockedTrips.has(clean(payload.viagemId)) || (item.method !== 'registrarColetor' && blockedPlates.has(itemPlate(item)))) {
+      blockDependents(item);
+      continue;
     }
-  } catch (error) {
-    problem = { type: 'storage', error };
-  } finally {
-    state.syncingQueue = false;
-    await renderQueueStatus();
-  }
-  if (sent) toast(`${sent} registro(s) sincronizado(s) com a planilha.`, 'success');
-  if (problem?.type === 'rejected') {
-    toast('Um registro precisa de conferência: o servidor não o aceitou e ele continua salvo neste aparelho.', 'error');
-  } else if (problem?.type === 'network') {
-    setStatus('Conexão instável. Os registros pendentes continuam salvos neste aparelho.', 'offline');
-  } else if (problem?.type === 'storage') {
-    toast(problem.error.message || 'Falha ao acessar os registros pendentes.', 'error');
-  }
-  if (sent) await refreshBootstrap();
-}
-
-async function sendOrQueue({ form, payload, method, button, loadingText, successText, onComplete }) {
-  setFormBusy(form, button, true, loadingText);
-  try {
-    if (navigator.onLine === false) {
-      await storePending(method, payload);
-      onComplete();
-      toast('Sem internet: registro guardado neste aparelho. Ele será enviado quando a conexão voltar.', 'pending');
-      return;
+    if (item.needsAttention && !manual) {
+      blockDependents(item);
+      continue;
     }
     try {
-      await bridge.call(method, [payload]);
-      await offlineStore.remove(payload.clientRequestId).catch(() => {});
-      await renderQueueStatus();
-      onComplete();
-      toast(successText, 'success');
-      await refreshBootstrap();
-      syncPendingQueue();
+      const record = { ...payload, ocorridoEm: payload.ocorridoEm || item.createdAt };
+      const result = await bridge.call(item.method, [record]);
+      await confirmPending(item, result);
+      sent += 1;
     } catch (error) {
-      if (!error.retryable) throw error;
-      await storePending(method, payload);
-      onComplete();
-      toast('Não foi possível confirmar o envio. O registro ficou salvo neste aparelho com o mesmo identificador para evitar duplicidade.', 'pending');
+      if (error.retryable !== false) {
+        problem = 'network';
+        break;
+      }
+      await offlineStore.markForReview(item.id, error.message);
+      blockDependents(item);
+      problem = 'rejected';
     }
+  }
+  if (sent) toast(`${sent} registro(s) sincronizado(s) com a planilha.`, 'success');
+  if (problem === 'rejected') {
+    toast('Um registro precisa de conferência: o servidor não o aceitou e ele continua salvo neste aparelho.', 'error');
+  } else if (problem === 'network') {
+    setStatus('Conexão instável. Os registros pendentes continuam salvos neste aparelho.', 'offline');
+  }
+}
+
+async function sendOrQueue({ form, payload, method, button, loadingText, onComplete }) {
+  setFormBusy(form, button, true, loadingText);
+  try {
+    await storePending(method, payload);
+    onComplete();
+    toast(navigator.onLine ? 'Registro guardado. Enviando para a planilha...' : 'Sem internet: registro guardado neste aparelho. Ele será enviado quando a conexão voltar.', 'pending');
+    if (navigator.onLine) void syncPendingQueue();
   } catch (error) {
     toast(error.message || 'Não foi possível guardar o registro. Mantenha os dados preenchidos e tente novamente.', 'error');
   } finally {
@@ -494,11 +629,13 @@ async function saveSaida(event) {
     observacoes: clean($('saidaObservacoes').value)
   };
   if (!payload.placaCarreta || !payload.fiscal) return toast('Informe a placa e o fiscal.', 'error');
+  if (state.openTrips.some(trip => plate(trip.placaCarreta) === payload.placaCarreta)) {
+    return toast('Esta carreta já tem uma saída aberta neste aparelho. Registre o retorno antes de abrir outra viagem.', 'error');
+  }
   if (!window.confirm(`Confirmar saída da carreta ${payload.placaCarreta} SEM peso?\nO peso será informado somente no retorno.`)) return;
   payload.clientRequestId = requestIdFor(form, payload);
   await sendOrQueue({
     form, payload, method: 'registrarSaida', button: $('saveSaida'), loadingText: 'Registrando saída...',
-    successText: `Saída da carreta ${payload.placaCarreta} registrada.`,
     onComplete: () => {
     form.reset();
     clearRequestId(form);
@@ -515,9 +652,10 @@ async function saveRetorno(event) {
   const trip = state.openTrips.find(item => clean(item.id) === viagemId);
   if (!trip) return toast('Selecione uma saída em aberto e confira a placa.', 'error');
   const kg = parseLocaleWeight($('retornoPeso').value, $('retornoUnidade').value);
-  if (!Number.isFinite(kg) || kg <= 0) return toast('Informe um peso válido e a unidade do comprovante.', 'error');
+  if (!Number.isFinite(kg) || kg <= 0 || kg > 100000) return toast('Informe um peso válido e a unidade do comprovante.', 'error');
   const payload = {
     viagemId,
+    placaCarreta: plate(trip.placaCarreta),
     pesoKg: kg,
     ticket: clean($('retornoTicket').value),
     fiscal: clean($('retornoFiscal').value),
@@ -529,7 +667,6 @@ async function saveRetorno(event) {
   payload.clientRequestId = requestIdFor(form, payload);
   await sendOrQueue({
     form, payload, method: 'registrarRetorno', button: $('saveRetorno'), loadingText: 'Registrando retorno...',
-    successText: `Retorno de ${plate(trip.placaCarreta)} registrado com ${formatKg(kg)}.`,
     onComplete: () => {
     form.reset();
     clearRequestId(form);
@@ -548,19 +685,60 @@ async function restoreCachedBootstrap() {
   try {
     const cached = await offlineStore.loadBootstrap();
     if (!cached) return false;
+    state.bootstrapCached = true;
     applyBootstrap(cached, cached.loadedAt);
     setStatus(navigator.onLine
       ? `Opções salvas neste aparelho em ${savedBootstrapLabel()}. Atualizando...`
       : `Sem internet. Usando as opções salvas em ${savedBootstrapLabel()}.`, navigator.onLine ? 'pending' : 'offline');
+    renderOfflineReadiness();
     return true;
   } catch (error) {
     return false;
   }
 }
 
-function registerOfflineShell() {
-  if (!('serviceWorker' in navigator)) return;
-  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+function renderOfflineReadiness() {
+  const node = $('offlineStatus');
+  if (state.shellReady && state.bootstrapCached) {
+    node.textContent = 'Pronto para usar sem internet neste aparelho.';
+    node.className = 'offline-readiness ready';
+  } else if (navigator.onLine) {
+    node.textContent = 'Preparando acesso offline. Mantenha a conexão até aparecer “Pronto para usar sem internet”.';
+    node.className = 'offline-readiness';
+  } else {
+    node.textContent = 'A preparação para uso offline ainda não foi confirmada neste aparelho.';
+    node.className = 'offline-readiness';
+  }
+}
+
+async function checkOfflineShell() {
+  const script = document.querySelector('script[src^="app.js"]');
+  const style = document.querySelector('link[rel="stylesheet"]');
+  const urls = ['./index.html',style.getAttribute('href'),script.getAttribute('src'),'./assets/logo-parnamirim.png'];
+  try {
+    const cached = await Promise.all(urls.map(url => caches.match(new URL(url, location.href))));
+    state.shellReady = Boolean(navigator.serviceWorker.controller && cached.every(Boolean));
+    renderOfflineReadiness();
+  } catch (error) {
+    state.shellReady = false;
+    renderOfflineReadiness();
+  }
+}
+
+async function registerOfflineShell() {
+  if (!('serviceWorker' in navigator) || !('caches' in window)) {
+    $('offlineStatus').textContent = 'Este navegador não permite abrir o programa sem internet.';
+    return;
+  }
+  navigator.serviceWorker.addEventListener('controllerchange', checkOfflineShell);
+  await checkOfflineShell();
+  try {
+    await navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' });
+    await navigator.serviceWorker.ready;
+    await checkOfflineShell();
+  } catch (error) {
+    await checkOfflineShell();
+  }
 }
 
 async function saveColetor(event) {
@@ -587,7 +765,6 @@ async function saveColetor(event) {
   payload.clientRequestId = requestIdFor(form, payload);
   await sendOrQueue({
     form, payload, method: 'registrarColetor', button: $('saveColetor'), loadingText: 'Registrando coletor...',
-    successText: `Coletor ${payload.placaColetor} registrado em ${payload.bairro}.`,
     onComplete: () => {
     form.reset();
     clearRequestId(form);
@@ -616,18 +793,25 @@ async function init() {
   });
   window.addEventListener('online',()=>{
     setStatus('Conexão voltou. Atualizando opções e enviando registros pendentes...', 'pending');
-    refreshBootstrap();
-    syncPendingQueue();
+    void syncPendingQueue();
   });
-  registerOfflineShell();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && navigator.onLine) void syncPendingQueue();
+  });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && navigator.onLine) void syncPendingQueue();
+  });
+  window.setInterval(() => {
+    if (!document.hidden && navigator.onLine && (!state.bootstrapLoadedAt || state.pendingItems.some(item => !item.needsAttention))) void syncPendingQueue();
+  }, 30000);
+  void registerOfflineShell();
   bridge.init();
   await restoreCachedBootstrap();
+  await renderQueueStatus();
   if (navigator.onLine) {
-    refreshBootstrap();
-    syncPendingQueue();
+    void syncPendingQueue();
   } else {
-    refreshBootstrap();
+    await refreshBootstrap();
   }
-  renderQueueStatus();
 }
 document.addEventListener('DOMContentLoaded',init);

@@ -42,7 +42,9 @@ button:disabled { cursor: wait; opacity: .65; }
 .system-status.offline::before { background: #c18a00; }
 .system-status.pending { background: #e4f5f8; color: #075d70; }
 .system-status.pending::before { background: var(--cyan); }
-.offline-note { margin: -12px 0 0; color: var(--muted); font-size: .84rem; }
+.offline-readiness { margin: -15px 0 14px; color: var(--muted); font-size: .84rem; font-weight: 700; }
+.offline-readiness.ready { color: var(--success); }
+.offline-note { margin: 0; color: var(--muted); font-size: .84rem; }
 .queue-status { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px 16px; margin: 0 0 18px; padding: 13px 15px; background: #fff8df; border: 1px solid #e8d58d; border-radius: 10px; color: #534400; }
 .queue-status > p { grid-column: 1; margin: 0; font-weight: 700; }
 .queue-status > .secondary-button { grid-column: 2; grid-row: 1; min-height: 42px; font-size: .88rem; }
